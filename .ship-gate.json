@@ -1,0 +1,23 @@
+{
+  "schema": "codex-ship-gate-v2",
+  "maxCodexRounds": 2,
+  "repos": [
+    {
+      "name": "codex-ship-gate",
+      "cwd": ".",
+      "staticChecks": [
+        { "name": "syntax-check", "cmd": "npm run check" },
+        { "name": "unit-tests", "cmd": "npm test" }
+      ],
+      "protectedPaths": [],
+      "domainInvariants": [
+        "Keep scripts/ship-gate.mjs zero-dependency (Node.js built-ins only) and domain-agnostic.",
+        "Never leak sensitive file contents (e.g. .env, private keys) into snapshots or audit prompts.",
+        "Never allow stale receipts, unreviewed adjudication edits, or repeated rounds to bypass exit-42 redesign latches."
+      ]
+    }
+  ],
+  "smokeChecks": [
+    { "name": "cli-e2e-smoke", "cwd": ".", "cmd": "npm run smoke" }
+  ]
+}

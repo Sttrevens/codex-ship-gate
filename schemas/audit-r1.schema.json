@@ -1,0 +1,64 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "CodexShipGateRound1Audit",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["verdict", "summary", "findings"],
+  "properties": {
+    "verdict": {
+      "type": "string",
+      "enum": ["CLEAN", "ISSUES_FOUND"],
+      "description": "CLEAN only when zero P0 and zero P1 findings exist."
+    },
+    "summary": {
+      "type": "string",
+      "description": "Concise 1-3 sentence technical summary of the audit."
+    },
+    "findings": {
+      "type": "array",
+      "description": "Prioritized concrete findings with exact file and line references.",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["id", "severity", "category", "file", "line", "claim", "repro_hint"],
+        "properties": {
+          "id": {
+            "type": "string",
+            "description": "Short stable identifier such as F1, F2, F3."
+          },
+          "severity": {
+            "type": "string",
+            "enum": ["P0", "P1", "P2"]
+          },
+          "category": {
+            "type": "string",
+            "enum": [
+              "correctness",
+              "security_privacy",
+              "boundary_hardcoding",
+              "resource_hygiene",
+              "observability",
+              "regression"
+            ]
+          },
+          "file": {
+            "type": "string",
+            "description": "Repo-relative file path."
+          },
+          "line": {
+            "type": "integer",
+            "description": "1-based line number (0 if file-level)."
+          },
+          "claim": {
+            "type": "string",
+            "description": "Concrete defect statement backed by code evidence."
+          },
+          "repro_hint": {
+            "type": "string",
+            "description": "Minimal input, call path, or test scenario that reproduces the defect."
+          }
+        }
+      }
+    }
+  }
+}

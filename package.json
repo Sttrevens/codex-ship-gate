@@ -1,0 +1,40 @@
+{
+  "name": "codex-ship-gate",
+  "version": "0.1.0",
+  "description": "Deterministic, tree-hash-bound pre-ship verification state machine and Agent Skill combining static checks, zero-mock runtime smoke, structured-JSON Codex adversarial review (hard-capped at 2 rounds), and latched redesign circuit breaking.",
+  "type": "module",
+  "license": "MIT",
+  "author": "Sttrevens",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/Sttrevens/codex-ship-gate.git"
+  },
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "bin": {
+    "codex-ship-gate": "./scripts/ship-gate.mjs"
+  },
+  "files": [
+    "SKILL.md",
+    "README.md",
+    "LICENSE",
+    "schemas/",
+    "scripts/ship-gate.mjs"
+  ],
+  "scripts": {
+    "check": "node --check scripts/ship-gate.mjs && node --check scripts/smoke-cli.mjs && node --check tests/ship-gate.test.mjs",
+    "test": "node --test tests/ship-gate.test.mjs",
+    "smoke": "node scripts/smoke-cli.mjs"
+  },
+  "keywords": [
+    "codex",
+    "agent-skill",
+    "code-review",
+    "quality-gate",
+    "verification",
+    "cli",
+    "claude-code",
+    "ai-coding"
+  ]
+}

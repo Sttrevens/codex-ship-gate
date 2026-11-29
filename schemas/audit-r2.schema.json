@@ -1,0 +1,117 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "CodexShipGateRound2Audit",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["summary", "reopened_ids", "disputed_rejections", "new_regressions"],
+  "properties": {
+    "summary": {
+      "type": "string",
+      "description": "Concise 1-3 sentence technical summary of the scope-locked Round 2 verification."
+    },
+    "reopened_ids": {
+      "type": "array",
+      "description": "Round 1 finding IDs marked FIXED that are still reproducible or only partially closed.",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["id", "file", "line", "reason", "repro_hint"],
+        "properties": {
+          "id": {
+            "type": "string",
+            "description": "Exact Round 1 finding ID (e.g. F1)."
+          },
+          "file": {
+            "type": "string",
+            "description": "Repo-relative file path."
+          },
+          "line": {
+            "type": "integer",
+            "description": "1-based line number (0 if file-level)."
+          },
+          "reason": {
+            "type": "string",
+            "description": "Why the fix failed to close the Round 1 defect."
+          },
+          "repro_hint": {
+            "type": "string",
+            "description": "Concrete input or path that still triggers the defect."
+          }
+        }
+      }
+    },
+    "disputed_rejections": {
+      "type": "array",
+      "description": "Round 1 P0/P1 finding IDs marked REJECTED whose counter-evidence is factually incorrect.",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["id", "file", "line", "reason"],
+        "properties": {
+          "id": {
+            "type": "string",
+            "description": "Exact Round 1 finding ID."
+          },
+          "file": {
+            "type": "string",
+            "description": "Repo-relative file path."
+          },
+          "line": {
+            "type": "integer",
+            "description": "1-based line number (0 if file-level)."
+          },
+          "reason": {
+            "type": "string",
+            "description": "Factual refutation of the REJECTED counter-evidence."
+          }
+        }
+      }
+    },
+    "new_regressions": {
+      "type": "array",
+      "description": "Defects newly introduced ONLY by the Round 1 to Round 2 fix diff. Do NOT report unrelated pre-existing issues.",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["id", "severity", "category", "file", "line", "claim", "repro_hint"],
+        "properties": {
+          "id": {
+            "type": "string",
+            "description": "Short identifier such as R2-1, R2-2."
+          },
+          "severity": {
+            "type": "string",
+            "enum": ["P0", "P1", "P2"]
+          },
+          "category": {
+            "type": "string",
+            "enum": [
+              "correctness",
+              "security_privacy",
+              "boundary_hardcoding",
+              "resource_hygiene",
+              "observability",
+              "regression"
+            ]
+          },
+          "file": {
+            "type": "string",
+            "description": "Repo-relative file path touched in the R1->R2 fix diff."
+          },
+          "line": {
+            "type": "integer",
+            "description": "1-based line number (0 if file-level)."
+          },
+          "claim": {
+            "type": "string",
+            "description": "Concrete regression introduced by the fix."
+          },
+          "repro_hint": {
+            "type": "string",
+            "description": "Minimal input or call path reproducing the regression."
+          }
+        }
+      }
+    }
+  }
+}
