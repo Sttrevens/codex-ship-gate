@@ -5,7 +5,7 @@
  *
  * Enforces:
  *   - Working-tree & contract hash binding across single- or multi-repo workspaces
- *     (any 1-byte source edit or config edit invalidates stale PASS receipts)
+ *     (changes to the audited tree or effective verification contract invalidate stale PASS receipts)
  *   - Deterministic Layer 1 static checks + protected-path isolation (working tree + base..HEAD)
  *   - Layer 2 real-runtime zero-mock smoke checks (no silent fake-pass)
  *   - Layer 3 structured-JSON adversarial `codex exec` audit (hard cap: 2 rounds,
@@ -36,7 +36,8 @@ const LOCK_FILE = ".receipt.lock";
 const MAX_SNAPSHOT_FILE_BYTES = 1024 * 1024; // 1 MiB
 const MAX_INLINE_DIFF_BYTES = 60 * 1024; // 60 KiB
 const DEFAULT_CMD_TIMEOUT_MS = 10 * 60 * 1000; // 10 min
-const DEFAULT_CODEX_TIMEOUT_MS = 15 * 60 * 1000; // 15 min
+const DEFAULT_CODEX_TIMEOUT_MS = 60 * 60 * 1000;
+const DEFAULT_CODEX_IDLE_WARNING_MS = 10 * 60 * 1000;
 
 const SENSITIVE_NAME_RE =
   /(^|\/)(\.env(\..*)?|id_rsa(\..*)?|id_ed25519(\..*)?|.*\.(pem|key|p12|pfx|jks)|.*(secret|credential|private[_-]?key).*)$/i;
@@ -656,6 +657,7 @@ function autoDetectConfig(cwd) {
     maxCodexRounds: 2,
     cmdTimeoutMs: DEFAULT_CMD_TIMEOUT_MS,
     codexTimeoutMs: DEFAULT_CODEX_TIMEOUT_MS,
+    codexIdleWarningMs: DEFAULT_CODEX_IDLE_WARNING_MS,
     repos: [
       {
         name,
@@ -670,6 +672,14 @@ function autoDetectConfig(cwd) {
   };
   cfg.contractHash = computeContractHash(cfg);
   return cfg;
+}
+
+function auditMilliseconds(value, fallback, key) {
+  const milliseconds = Number(value ?? fallback);
+  if (!Number.isSafeInteger(milliseconds) || milliseconds <= 0) {
+    throw new Error(`Invalid ${key}: expected a positive integer number of milliseconds.`);
+  }
+  return milliseconds;
 }
 
 export function loadConfig({ cwd = process.cwd(), configPath = null } = {}) {
@@ -720,7 +730,8 @@ export function loadConfig({ cwd = process.cwd(), configPath = null } = {}) {
     configDir,
     maxCodexRounds,
     cmdTimeoutMs: Number(raw.cmdTimeoutMs || DEFAULT_CMD_TIMEOUT_MS),
-    codexTimeoutMs: Number(raw.codexTimeoutMs || DEFAULT_CODEX_TIMEOUT_MS),
+    codexTimeoutMs: auditMilliseconds(raw.codexTimeoutMs, DEFAULT_CODEX_TIMEOUT_MS, "codexTimeoutMs"),
+    codexIdleWarningMs: auditMilliseconds(raw.codexIdleWarningMs, DEFAULT_CODEX_IDLE_WARNING_MS, "codexIdleWarningMs"),
     repos,
     smokeChecks,
   };
@@ -1547,51 +1558,30 @@ function buildRound2Prompt(repo, r1Result, adjudication, delta) {
   ].join("\n");
 }
 
-function invokeCodexAudit({ repoRoot, schemaPath, outPath, prompt, model = null, timeoutMs = DEFAULT_CODEX_TIMEOUT_MS, codexRunner = null }) {
+function invokeCodexAudit({ repoRoot, schemaPath, outPath, prompt, model = null, timeoutMs = DEFAULT_CODEX_TIMEOUT_MS, idleWarningMs = DEFAULT_CODEX_IDLE_WARNING_MS, codexRunner = null }) {
   ensurePrivateDir(path.dirname(outPath));
   if (codexRunner) {
-    return codexRunner({ repoRoot, schemaPath, outPath, prompt, model });
+    return codexRunner({ repoRoot, schemaPath, outPath, prompt, model, timeoutMs, idleWarningMs });
   }
-  const args = [
-    "exec",
-    "--ephemeral",
-    "-C",
-    repoRoot,
-    "-s",
-    "read-only",
-    "--output-schema",
-    schemaPath,
-    "-o",
-    outPath,
-  ];
-  if (!isGitRepo(repoRoot)) {
-    args.push("--skip-git-repo-check");
-  }
-  if (model) {
-    args.push("-m", model);
-  }
+  const attempt = fs.mkdtempSync(path.join(path.dirname(outPath), ".codex-"));
+  const output = path.join(attempt, "response.json");
+  const args = ["exec", "--ephemeral", "-C", repoRoot, "-s", "read-only", "--output-schema", schemaPath, "-o", output];
+  if (!isGitRepo(repoRoot)) args.push("--skip-git-repo-check");
+  if (model) args.push("-m", model);
   args.push("-");
-
-  const start = Date.now();
-  const res = spawnSync("codex", args, {
-    input: prompt,
-    encoding: "utf8",
-    stdio: ["pipe", "inherit", "inherit"],
-    env: process.env,
-    timeout: timeoutMs,
-  });
-  const durationMs = Date.now() - start;
-  if (res.error) {
-    throw new Error(`Failed to spawn codex: ${res.error.message}`);
+  try {
+    const start = Date.now();
+    const res = spawnSync(process.execPath, [
+      path.join(__dirname, "codex-audit-monitor.mjs"), String(timeoutMs), String(idleWarningMs), String(process.pid), ...args,
+    ], { input: prompt, stdio: ["pipe", "inherit", "inherit"] });
+    if (res.error) throw res.error;
+    if (res.status !== 0) throw new Error("Codex audit did not complete successfully");
+    if (!fs.existsSync(output)) throw new Error("codex exec did not write a result for this attempt");
+    const raw = fs.readFileSync(output, "utf8");
+    return { parsed: JSON.parse(raw), raw, durationMs: Date.now() - start };
+  } finally {
+    fs.rmSync(attempt, { recursive: true, force: true });
   }
-  if (res.status !== 0) {
-    throw new Error(`codex exec exited with status ${res.status}`);
-  }
-  if (!fs.existsSync(outPath)) {
-    throw new Error(`codex exec did not write output file: ${outPath}`);
-  }
-  const raw = fs.readFileSync(outPath, "utf8").trim();
-  return { parsed: JSON.parse(raw), durationMs };
 }
 
 function isRepoLatchedForRedesign(auditRec) {
@@ -1685,6 +1675,7 @@ export function cmdAudit({
       };
 
       let snapshot;
+      let raw;
       let parsed;
       let durationMs;
       try {
@@ -1696,8 +1687,10 @@ export function cmdAudit({
           prompt,
           model,
           timeoutMs: config.codexTimeoutMs,
+          idleWarningMs: config.codexIdleWarningMs,
           codexRunner,
         });
+        raw = res.raw;
         parsed = res.parsed;
         durationMs = res.durationMs;
       } catch (err) {
@@ -1735,6 +1728,7 @@ export function cmdAudit({
           latchTripped = true;
           return;
         }
+        if (raw !== undefined) writeFileAtomic(outPath, raw);
         r.auditsByRepo[repo.name] = {
           runId,
           contractHash: config.contractHash,
@@ -1814,13 +1808,14 @@ export function cmdAudit({
       const outPath = path.join(auditDir, "r2.json");
       const prompt = buildRound2Prompt(repo, rec.r1, rec.adjudication, delta);
 
-      const { parsed, durationMs } = invokeCodexAudit({
+      const { parsed, raw, durationMs } = invokeCodexAudit({
         repoRoot: repo.absCwd,
         schemaPath: SCHEMA_R2,
         outPath,
         prompt,
         model,
         timeoutMs: config.codexTimeoutMs,
+        idleWarningMs: config.codexIdleWarningMs,
         codexRunner,
       });
 
@@ -1871,6 +1866,7 @@ export function cmdAudit({
           latchTripped = true;
           return;
         }
+        if (raw !== undefined) writeFileAtomic(outPath, raw);
         cur.r2 = {
           status,
           repoTreeHash: postHashInfo.treeHash,

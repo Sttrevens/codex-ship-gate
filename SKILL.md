@@ -5,7 +5,7 @@ description: Deterministic, tree-hash-bound pre-ship verification protocol and C
 
 # Codex Ship Gate — Deterministic Verification State Machine
 
-Never report a task "ready" or "ship-gate PASS" from memory, partial checks, or stale test output. The runner enforces discipline mechanically via **working-tree hash (`tree_hash`) and contract hash binding**: any 1-byte source edit or config edit automatically invalidates prior PASS receipts until re-verified.
+Never report a task "ready" or "ship-gate PASS" from memory, partial checks, or stale test output. Each PASS receipt binds to the **working-tree hash (`tree_hash`) and effective verification contract**. A change to either requires fresh verification.
 
 ```bash
 # Point RUNNER to this skill's bundled script (or `codex-ship-gate` if installed globally)
@@ -84,6 +84,8 @@ Keep global methodology here; place repo-specific commands, protected boundaries
 {
   "schema": "codex-ship-gate-v2",
   "maxCodexRounds": 2,
+  "codexTimeoutMs": 3600000,
+  "codexIdleWarningMs": 600000,
   "repos": [
     {
       "name": "app",
@@ -104,3 +106,5 @@ Keep global methodology here; place repo-specific commands, protected boundaries
   ]
 }
 ```
+
+Both audit rounds retain the native Codex transcript. After `codexIdleWarningMs` (default 10 minutes) with no observable review milestone, the runner warns once and continues. Treat this message as an observation of the output stream. A tool or model activity can begin another quiet period. At `codexTimeoutMs` (default 60 minutes from reviewer launch), stop and report the incomplete attempt. Retrying requires a fresh reviewer result. Both options accept positive integer milliseconds. The effective total deadline is contract-bound. The warning interval is excluded from the contract hash. Editing a tracked configuration file can still change the working-tree hash.

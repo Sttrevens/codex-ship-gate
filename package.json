@@ -20,11 +20,12 @@
     "README.md",
     "LICENSE",
     "schemas/",
-    "scripts/ship-gate.mjs"
+    "scripts/ship-gate.mjs",
+    "scripts/codex-audit-monitor.mjs"
   ],
   "scripts": {
-    "check": "node --check scripts/ship-gate.mjs && node --check scripts/smoke-cli.mjs && node --check tests/ship-gate.test.mjs",
-    "test": "node --test tests/ship-gate.test.mjs",
+    "check": "node --check scripts/ship-gate.mjs && node --check scripts/codex-audit-monitor.mjs && node --check scripts/smoke-cli.mjs && node --check tests/ship-gate.test.mjs && node --check tests/audit-monitor.test.mjs",
+    "test": "node --test tests/ship-gate.test.mjs tests/audit-monitor.test.mjs",
     "smoke": "node scripts/smoke-cli.mjs"
   },
   "keywords": [

@@ -13,7 +13,7 @@ OpenAI's official [`openai/codex-plugin-cc`](https://github.com/openai/codex-plu
 It solves three specific failure modes that prose-only review skills repeatedly miss under deadline pressure:
 
 1. **Last-minute edits silently bypassing existing checks**  
-   Agents routinely run tests, make a "quick 1-line fix", and report success using stale results. `codex-ship-gate` binds every gate receipt to a deterministic **working-tree hash** (`HEAD` + staged index + dirty/untracked files + dirty submodules + `assume-unchanged` paths) and a **contract hash** of `.ship-gate.json`. Any 1-byte edit automatically invalidates prior `PASS` receipts until re-verified.
+   Agents routinely run tests, make a "quick 1-line fix", and report success using stale results. `codex-ship-gate` binds every gate receipt to a deterministic **working-tree hash** (`HEAD` + staged index + dirty/untracked files + dirty submodules + `assume-unchanged` paths) and a **contract hash** of `.ship-gate.json`. Changes to the audited working tree or effective verification contract invalidate prior `PASS` receipts.
 2. **Prose review loops that never converge**  
    Unstructured review reports let agents cherry-pick easy fixes, silently drop inconvenient `P1`s, patch without regression tests, and loop indefinitely. `codex-ship-gate` enforces:
    - Structured JSON outputs via `codex exec --output-schema` (validated at runtime with `additionalProperties: false`);
@@ -118,6 +118,8 @@ Place an optional `.ship-gate.json` at the repo root (supports single-repo and m
 {
   "schema": "codex-ship-gate-v2",
   "maxCodexRounds": 2,
+  "codexTimeoutMs": 3600000,
+  "codexIdleWarningMs": 600000,
   "repos": [
     {
       "name": "app",
@@ -138,6 +140,17 @@ Place an optional `.ship-gate.json` at the repo root (supports single-repo and m
   ]
 }
 ```
+
+Both audit rounds apply these per-invocation settings, in positive integer milliseconds.
+
+| Setting | Default | Effect |
+| --- | --- | --- |
+| `codexIdleWarningMs` | 600000 (10 minutes) | Prints one live warning per quiet period. A new command, tool milestone or model message can start a new period. Telemetry and heartbeat lines leave the clock running. |
+| `codexTimeoutMs` | 3600000 (60 minutes) | Stops the review when its total time expires, including periods of visible activity. A timed-out attempt exits unsuccessfully and preserves the previous audit result. |
+
+The native Codex transcript remains visible, including its model and reasoning-effort header. An idle warning describes what the runner can observe while Codex may still be working. On timeout the monitor terminates the owned process group (the child process tree on Windows) and closes its capture pipes. A process that independently detaches into another session may outlive its launcher.
+
+The effective total deadline remains part of the contract hash. On upgrade, repositories that used the former 15-minute default will need fresh receipts under the new default. An explicit existing deadline keeps its value and contract identity. Changing only the idle warning interval preserves the contract hash. If the configuration file is tracked, editing it can still change the working-tree hash.
 
 For pure library or documentation repos with no runtime entry point (and no configured `smokeChecks`), pass:
 
