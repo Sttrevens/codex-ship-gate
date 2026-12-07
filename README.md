@@ -33,7 +33,7 @@ It solves three specific failure modes that prose-only review skills repeatedly 
 | --- | --- | --- |
 | **Layer 1 · Static** | `protectedPaths` isolation (working tree + `base..HEAD`), typecheck, unit tests, build | Deterministic shell exit codes |
 | **Layer 2 · Smoke** | Zero-mock real entry-point verification (browser root URL, built CLI binary, or live endpoint) | Deterministic shell exit codes |
-| **Layer 3 · Audit** | Implicit hardcoding, cross-module bugs, privacy/security leaks, vacuous tests (`full` tier only) | `codex exec --ephemeral -s read-only --output-schema` |
+| **Layer 3 · Audit** | Effective production diff budget (warn `>400`, fail-fast split/override `>800` prod lines), implicit hardcoding, cross-module bugs, privacy/security leaks, vacuous tests (`full` tier only) | Diff classifier + `codex exec --ephemeral -s read-only --output-schema` |
 | **Layer 4 · Seal** | Verifies all required receipts are `PASS` on the exact current `tree_hash`, `contract_hash`, and `base` commit | `ship-gate seal` (exit `0` / `1` / `42`) |
 
 State, receipts, and R1 -> R2 diff snapshots live **outside** the repository in `~/.cache/codex-ship-gate/<workspace-id>/` (mode `0700` / `0600`, sensitive filenames like `.env*` and `*.key` redacted from diff prompts).
@@ -90,8 +90,8 @@ node scripts/ship-gate.mjs seal   --cwd /path/to/repo --tier quick
 node scripts/ship-gate.mjs static --cwd /path/to/repo             # [--base main]
 node scripts/ship-gate.mjs smoke  --cwd /path/to/repo
 
-# 2. Round 1 adversarial audit (structured JSON)
-node scripts/ship-gate.mjs audit  --cwd /path/to/repo --round 1   # [--base main]
+# 2. Round 1 adversarial audit (checks effective prod diff budget before invoking Codex)
+node scripts/ship-gate.mjs audit  --cwd /path/to/repo --round 1   # [--base main] [--allow-large-diff "<reason>"]
 
 # If Round 1 exits 0 (CLEAN), jump straight to `seal --tier full`.
 # Otherwise adjudicate every P0/P1 finding:
@@ -120,6 +120,11 @@ Place an optional `.ship-gate.json` at the repo root (supports single-repo and m
   "maxCodexRounds": 2,
   "codexTimeoutMs": 3600000,
   "codexIdleWarningMs": 600000,
+  "diffBudget": {
+    "warnProdLines": 400,
+    "maxProdLines": 800,
+    "excludePatterns": []
+  },
   "repos": [
     {
       "name": "app",
@@ -147,6 +152,9 @@ Both audit rounds apply these per-invocation settings, in positive integer milli
 | --- | --- | --- |
 | `codexIdleWarningMs` | 600000 (10 minutes) | Prints one live warning per quiet period. A new command, tool milestone or model message can start a new period. Telemetry and heartbeat lines leave the clock running. |
 | `codexTimeoutMs` | 3600000 (60 minutes) | Stops the review when its total time expires, including periods of visible activity. A timed-out attempt exits unsuccessfully and preserves the previous audit result. |
+| `diffBudget.warnProdLines` | 400 | Effective production lines (excluding tests, docs, lockfiles, binaries, generated/minified/sensitive files, and pure renames) above which Round 1 warns about review recall and Round 2 churn risk. Warning-only (excluded from contract hash). |
+| `diffBudget.maxProdLines` | 800 | Effective production lines above which Round 1 fails fast with `DIFF_TOO_LARGE` before invoking Codex, prompting commit slicing (`--base <ref>`) or an explicit `--allow-large-diff "<reason>"` surfaced verbatim in `seal`. Contract-bound. |
+| `diffBudget.excludePatterns` | `[]` | Additional repo-relative glob patterns excluded from the effective production line count (e.g., generated schemas or data manifests). Contract-bound. |
 
 The native Codex transcript remains visible, including its model and reasoning-effort header. An idle warning describes what the runner can observe while Codex may still be working. On timeout the monitor terminates the owned process group (the child process tree on Windows) and closes its capture pipes. A process that independently detaches into another session may outlive its launcher.
 

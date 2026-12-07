@@ -24,8 +24,8 @@
     "scripts/codex-audit-monitor.mjs"
   ],
   "scripts": {
-    "check": "node --check scripts/ship-gate.mjs && node --check scripts/codex-audit-monitor.mjs && node --check scripts/smoke-cli.mjs && node --check tests/ship-gate.test.mjs && node --check tests/audit-monitor.test.mjs",
-    "test": "node --test tests/ship-gate.test.mjs tests/audit-monitor.test.mjs",
+    "check": "node --check scripts/ship-gate.mjs && node --check scripts/codex-audit-monitor.mjs && node --check scripts/smoke-cli.mjs && node --check tests/ship-gate.test.mjs && node --check tests/audit-monitor.test.mjs && node --check tests/diff-budget.test.mjs",
+    "test": "node --test tests/ship-gate.test.mjs tests/audit-monitor.test.mjs tests/diff-budget.test.mjs",
     "smoke": "node scripts/smoke-cli.mjs"
   },
   "keywords": [

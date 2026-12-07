@@ -38,6 +38,41 @@ const MAX_INLINE_DIFF_BYTES = 60 * 1024; // 60 KiB
 const DEFAULT_CMD_TIMEOUT_MS = 10 * 60 * 1000; // 10 min
 const DEFAULT_CODEX_TIMEOUT_MS = 60 * 60 * 1000;
 const DEFAULT_CODEX_IDLE_WARNING_MS = 10 * 60 * 1000;
+const DEFAULT_DIFF_WARN_PROD_LINES = 400;
+const DEFAULT_DIFF_MAX_PROD_LINES = 800;
+const GIT_EMPTY_TREE_SHA = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
+
+const LOCKFILE_BASENAMES = new Set([
+  "package-lock.json",
+  "npm-shrinkwrap.json",
+  "yarn.lock",
+  "pnpm-lock.yaml",
+  "bun.lock",
+  "bun.lockb",
+  "cargo.lock",
+  "poetry.lock",
+  "pipfile.lock",
+  "uv.lock",
+  "go.sum",
+  "gemfile.lock",
+  "composer.lock",
+  "podfile.lock",
+  "package.resolved",
+  "flake.lock",
+  "mix.lock",
+  "pubspec.lock",
+  "gradle.lockfile",
+  "packages.lock.json",
+]);
+
+const GENERATED_PATH_RE =
+  /(^|\/)(vendor|third_party|__snapshots__)\/|\.(min\.(js|mjs|cjs|css)|map|snap|pb\.go|generated\.[^/]+|g\.dart|designer\.cs)$|_pb2\.py$/i;
+
+const TEST_PATH_RE =
+  /(^|\/)(test|tests|__tests__|__mocks__|spec|specs|e2e|fixtures|__fixtures__)\/|(\.|_|-)((test|spec))\.[^/]+$|(^|\/)test_[^/]+\.[^/]+$|(^|\/)conftest\.py$/i;
+
+const DOC_PATH_RE =
+  /\.(md|mdx|rst|txt|adoc)$|(^|\/)(license(\.[^/]+)?|notice|changelog(\.[^/]+)?|authors|codeowners)$/i;
 
 const SENSITIVE_NAME_RE =
   /(^|\/)(\.env(\..*)?|id_rsa(\..*)?|id_ed25519(\..*)?|.*\.(pem|key|p12|pfx|jks)|.*(secret|credential|private[_-]?key).*)$/i;
@@ -563,15 +598,340 @@ function repoHasChanges(repo, baseRef) {
 }
 
 // ---------------------------------------------------------------------------
+// Diff Budget Accounting (Effective Production LOC, Noise-Excluded)
+// ---------------------------------------------------------------------------
+
+function globToRegExp(pattern) {
+  const norm = normalizePosixRel(pattern);
+  const matchBasename = !norm.includes("/");
+  let re = "";
+  for (let i = 0; i < norm.length; ) {
+    if (norm[i] === "*" && norm[i + 1] === "*") {
+      let j = i + 2;
+      while (norm[j] === "*") j++;
+      if (norm[j] === "/") {
+        re += "(?:.+/)?";
+        i = j + 1;
+      } else {
+        re += ".*";
+        i = j;
+      }
+    } else if (norm[i] === "*") {
+      re += "[^/]*";
+      i++;
+    } else if (norm[i] === "?") {
+      re += "[^/]";
+      i++;
+    } else {
+      re += norm[i].replace(/[.+^${}()|[\]\\]/g, "\\$&");
+      i++;
+    }
+  }
+  return new RegExp(matchBasename ? `(?:^|/)${re}$` : `^${re}$`, "i");
+}
+
+function compileExcludeMatchers(patterns) {
+  return (patterns || []).map((p) => globToRegExp(p));
+}
+
+export function classifyDiffPath(relPath, excludePatterns = []) {
+  const norm = normalizePosixRel(relPath);
+  if (isSensitiveRelPath(norm)) {
+    return "excluded";
+  }
+  const base = norm.split("/").pop()?.toLowerCase() || "";
+  if (LOCKFILE_BASENAMES.has(base) || GENERATED_PATH_RE.test(norm)) {
+    return "excluded";
+  }
+  const matchers =
+    excludePatterns.length > 0 && excludePatterns[0] instanceof RegExp
+      ? excludePatterns
+      : compileExcludeMatchers(excludePatterns);
+  for (const re of matchers) {
+    if (re.test(norm)) return "excluded";
+  }
+  if (TEST_PATH_RE.test(norm)) return "test";
+  if (DOC_PATH_RE.test(norm)) return "doc";
+  return "prod";
+}
+
+/**
+ * Parse `git diff --numstat -z -M` output cleanly, handling renames, spaces, and binaries.
+ * Format:
+ *   normal: `<added>\t<deleted>\t<path>\0`
+ *   rename: `<added>\t<deleted>\t\0<oldPath>\0<newPath>\0`
+ */
+export function parseGitNumstatZ(rawBufOrStr) {
+  const raw = Buffer.isBuffer(rawBufOrStr) ? rawBufOrStr.toString("utf8") : String(rawBufOrStr || "");
+  if (!raw) return [];
+  const tokens = raw.split("\0");
+  const records = [];
+  let i = 0;
+  while (i < tokens.length) {
+    const tok = tokens[i++];
+    if (!tok) continue;
+    const t1 = tok.indexOf("\t");
+    if (t1 === -1) continue;
+    const t2 = tok.indexOf("\t", t1 + 1);
+    if (t2 === -1) continue;
+    const addedStr = tok.slice(0, t1);
+    const deletedStr = tok.slice(t1 + 1, t2);
+    const rest = tok.slice(t2 + 1);
+    let filePath = rest;
+    let origPath = null;
+    if (rest === "") {
+      origPath = tokens[i++] || null;
+      filePath = tokens[i++] || "";
+    }
+    const binary = addedStr === "-" || deletedStr === "-";
+    const added = binary ? 0 : Number.parseInt(addedStr, 10) || 0;
+    const deleted = binary ? 0 : Number.parseInt(deletedStr, 10) || 0;
+    if (filePath) {
+      records.push({ path: filePath, origPath, added, deleted, binary });
+    }
+  }
+  return records;
+}
+
+function countTextFileLines(absPath) {
+  const fd = fs.openSync(absPath, "r");
+  try {
+    const buf = Buffer.allocUnsafe(64 * 1024);
+    let totalBytes = 0;
+    let newlines = 0;
+    let lastByte = -1;
+    while (true) {
+      const n = fs.readSync(fd, buf, 0, buf.length, null);
+      if (n <= 0) break;
+      if (totalBytes === 0 && isBinaryBuffer(buf.subarray(0, n))) {
+        return { binary: true, lines: 0 };
+      }
+      totalBytes += n;
+      lastByte = buf[n - 1];
+      for (let i = 0; i < n; i++) {
+        if (buf[i] === 0x0a) newlines++;
+      }
+    }
+    if (totalBytes === 0) return { binary: false, lines: 0 };
+    return { binary: false, lines: lastByte === 0x0a ? newlines : newlines + 1 };
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+
+export function measureRepoDiffBudget(repo, baseCommit, diffBudget) {
+  const budget = diffBudget || {
+    warnProdLines: DEFAULT_DIFF_WARN_PROD_LINES,
+    maxProdLines: DEFAULT_DIFF_MAX_PROD_LINES,
+    excludePatterns: [],
+  };
+  const scope = getGitScope(repo.absCwd);
+  if (!scope) {
+    return {
+      available: false,
+      prodLines: 0,
+      prodFiles: 0,
+      testLines: 0,
+      testFiles: 0,
+      docLines: 0,
+      docFiles: 0,
+      excludedFiles: 0,
+      topProdFiles: [],
+      band: "OK",
+      warnProdLines: budget.warnProdLines,
+      maxProdLines: budget.maxProdLines,
+    };
+  }
+
+  const { gitRoot, relSubdir } = scope;
+  const excludeMatchers = compileExcludeMatchers(budget.excludePatterns);
+  const head = getGitHead(gitRoot);
+  const compareRef = baseCommit || (head === "UNBORN" ? GIT_EMPTY_TREE_SHA : "HEAD");
+
+  const diffArgs = ["diff", "--numstat", "-z", "-M", compareRef];
+  if (relSubdir) diffArgs.push("--", relSubdir);
+  const diffRes = runGit(gitRoot, diffArgs, { buffer: true });
+  if (diffRes.status !== 0) {
+    throw new Error(`git diff --numstat failed in ${gitRoot}: ${String(diffRes.stderr || "").trim()}`);
+  }
+
+  const perFile = new Map();
+  const toDisplayRel = (gitRel) =>
+    relSubdir && gitRel.startsWith(`${relSubdir}/`) ? gitRel.slice(relSubdir.length + 1) : gitRel;
+
+  for (const rec of parseGitNumstatZ(diffRes.stdout)) {
+    const displayRel = toDisplayRel(rec.path);
+    const category = rec.binary ? "excluded" : classifyDiffPath(displayRel, excludeMatchers);
+    perFile.set(displayRel, {
+      path: displayRel,
+      category,
+      added: rec.added,
+      deleted: rec.deleted,
+      lines: rec.added + rec.deleted,
+      binary: rec.binary,
+    });
+  }
+
+  for (const entry of getGitDirtyEntries(repo.absCwd)) {
+    if (entry.status !== "??") continue;
+    const displayRel = toDisplayRel(entry.path);
+    if (perFile.has(displayRel)) continue;
+    const resolved = resolveContainedPath(gitRoot, entry.path);
+    if (!resolved.ok || !resolved.lstat || !resolved.lstat.isFile()) {
+      perFile.set(displayRel, {
+        path: displayRel,
+        category: "excluded",
+        added: 0,
+        deleted: 0,
+        lines: 0,
+        binary: true,
+      });
+      continue;
+    }
+    const baseCategory = classifyDiffPath(displayRel, excludeMatchers);
+    if (baseCategory === "excluded") {
+      perFile.set(displayRel, {
+        path: displayRel,
+        category: "excluded",
+        added: 0,
+        deleted: 0,
+        lines: 0,
+        binary: false,
+      });
+      continue;
+    }
+    const counted = countTextFileLines(resolved.absPath);
+    const category = counted.binary ? "excluded" : baseCategory;
+    perFile.set(displayRel, {
+      path: displayRel,
+      category,
+      added: counted.lines,
+      deleted: 0,
+      lines: counted.lines,
+      binary: counted.binary,
+    });
+  }
+
+  let prodLines = 0;
+  let prodFiles = 0;
+  let testLines = 0;
+  let testFiles = 0;
+  let docLines = 0;
+  let docFiles = 0;
+  let excludedFiles = 0;
+  const prodList = [];
+
+  for (const item of perFile.values()) {
+    if (item.category === "prod") {
+      prodLines += item.lines;
+      prodFiles++;
+      prodList.push(item);
+    } else if (item.category === "test") {
+      testLines += item.lines;
+      testFiles++;
+    } else if (item.category === "doc") {
+      docLines += item.lines;
+      docFiles++;
+    } else {
+      excludedFiles++;
+    }
+  }
+
+  prodList.sort((a, b) => b.lines - a.lines || (a.path < b.path ? -1 : a.path > b.path ? 1 : 0));
+
+  const band =
+    prodLines > budget.maxProdLines ? "BLOCK" : prodLines > budget.warnProdLines ? "WARN" : "OK";
+
+  return {
+    available: true,
+    prodLines,
+    prodFiles,
+    testLines,
+    testFiles,
+    docLines,
+    docFiles,
+    excludedFiles,
+    topProdFiles: prodList.slice(0, 12).map((f) => ({
+      path: isSensitiveRelPath(f.path) ? "[redacted sensitive path]" : f.path,
+      added: f.added,
+      deleted: f.deleted,
+      lines: f.lines,
+    })),
+    band,
+    warnProdLines: budget.warnProdLines,
+    maxProdLines: budget.maxProdLines,
+  };
+}
+
+function normalizeDiffBudget(rawDiffBudget) {
+  if (rawDiffBudget === undefined || rawDiffBudget === null) {
+    return {
+      warnProdLines: DEFAULT_DIFF_WARN_PROD_LINES,
+      maxProdLines: DEFAULT_DIFF_MAX_PROD_LINES,
+      excludePatterns: [],
+    };
+  }
+  if (typeof rawDiffBudget !== "object" || Array.isArray(rawDiffBudget)) {
+    throw new Error("Invalid diffBudget: expected an object.");
+  }
+  const warnRaw = rawDiffBudget.warnProdLines ?? DEFAULT_DIFF_WARN_PROD_LINES;
+  const warnProdLines = Number(warnRaw);
+  if (!Number.isSafeInteger(warnProdLines) || warnProdLines <= 0) {
+    throw new Error("Invalid diffBudget.warnProdLines: expected a positive integer.");
+  }
+  const maxDefault = Math.max(DEFAULT_DIFF_MAX_PROD_LINES, warnProdLines);
+  const maxRaw = rawDiffBudget.maxProdLines ?? maxDefault;
+  const maxProdLines = Number(maxRaw);
+  if (!Number.isSafeInteger(maxProdLines) || maxProdLines <= 0) {
+    throw new Error("Invalid diffBudget.maxProdLines: expected a positive integer.");
+  }
+  if (maxProdLines < warnProdLines) {
+    throw new Error(
+      `Invalid diffBudget: maxProdLines (${maxProdLines}) must be >= warnProdLines (${warnProdLines}).`
+    );
+  }
+  let excludePatterns = [];
+  if (rawDiffBudget.excludePatterns !== undefined) {
+    if (!Array.isArray(rawDiffBudget.excludePatterns)) {
+      throw new Error("Invalid diffBudget.excludePatterns: expected an array of glob strings.");
+    }
+    excludePatterns = rawDiffBudget.excludePatterns.map((p, idx) => {
+      if (typeof p !== "string" || !p.trim()) {
+        throw new Error(`Invalid diffBudget.excludePatterns[${idx}]: expected a non-empty string.`);
+      }
+      return normalizePosixRel(p.trim());
+    });
+  }
+  return { warnProdLines, maxProdLines, excludePatterns };
+}
+
+function validateExplanationReason(raw, flagName) {
+  const trimmed = String(raw || "").trim();
+  if (trimmed.length < 8 || PLACEHOLDER_RE.test(trimmed)) {
+    return { ok: false, error: `[ship-gate] ${flagName} must be a concrete explanation (>= 8 chars, non-placeholder).` };
+  }
+  return { ok: true, value: trimmed };
+}
+
+// ---------------------------------------------------------------------------
 // Config Loading, Contract Hashing & Auto-Detection
 // ---------------------------------------------------------------------------
 
 function computeContractHash(normalizedConfig) {
+  const db = normalizedConfig.diffBudget || {
+    warnProdLines: DEFAULT_DIFF_WARN_PROD_LINES,
+    maxProdLines: DEFAULT_DIFF_MAX_PROD_LINES,
+    excludePatterns: [],
+  };
   const canonical = {
     schema: normalizedConfig.schema,
     maxCodexRounds: normalizedConfig.maxCodexRounds,
     cmdTimeoutMs: normalizedConfig.cmdTimeoutMs,
     codexTimeoutMs: normalizedConfig.codexTimeoutMs,
+    diffBudget: {
+      maxProdLines: db.maxProdLines,
+      excludePatterns: [...new Set(db.excludePatterns || [])].sort(),
+    },
     repos: normalizedConfig.repos.map((r) => ({
       name: r.name,
       absCwd: r.absCwd,
@@ -658,6 +1018,7 @@ function autoDetectConfig(cwd) {
     cmdTimeoutMs: DEFAULT_CMD_TIMEOUT_MS,
     codexTimeoutMs: DEFAULT_CODEX_TIMEOUT_MS,
     codexIdleWarningMs: DEFAULT_CODEX_IDLE_WARNING_MS,
+    diffBudget: normalizeDiffBudget(null),
     repos: [
       {
         name,
@@ -732,6 +1093,7 @@ export function loadConfig({ cwd = process.cwd(), configPath = null } = {}) {
     cmdTimeoutMs: Number(raw.cmdTimeoutMs || DEFAULT_CMD_TIMEOUT_MS),
     codexTimeoutMs: auditMilliseconds(raw.codexTimeoutMs, DEFAULT_CODEX_TIMEOUT_MS, "codexTimeoutMs"),
     codexIdleWarningMs: auditMilliseconds(raw.codexIdleWarningMs, DEFAULT_CODEX_IDLE_WARNING_MS, "codexIdleWarningMs"),
+    diffBudget: normalizeDiffBudget(raw.diffBudget),
     repos,
     smokeChecks,
   };
@@ -1174,17 +1536,28 @@ function getCommittedChangedPathsBetween(gitRoot, relSubdir, fromHead, toHead) {
   return r.stdout.toString("utf8").split("\0").filter(Boolean);
 }
 
+function countUnifiedDiffChangedLines(diffPiece) {
+  let count = 0;
+  for (const line of String(diffPiece || "").split("\n")) {
+    if ((line.startsWith("+") && !line.startsWith("+++")) || (line.startsWith("-") && !line.startsWith("---"))) {
+      count++;
+    }
+  }
+  return count;
+}
+
 /**
  * Compute true R1-worktree -> R2-worktree delta regardless of whether HEAD advanced.
  * Never bypasses sensitive-file redaction or symlink containment.
  */
-export function computeR1ToR2Delta(repo, r1Snapshot) {
+export function computeR1ToR2Delta(repo, r1Snapshot, diffBudget = null) {
   const scope = getGitScope(repo.absCwd);
   if (!scope || !r1Snapshot?.git) {
-    return { changedFiles: null, diffText: "(non-git workspace; inspect modified files directly)" };
+    return { changedFiles: null, prodChangedLines: 0, diffText: "(non-git workspace; inspect modified files directly)" };
   }
 
   const { gitRoot, relSubdir } = scope;
+  const excludeMatchers = compileExcludeMatchers(diffBudget?.excludePatterns || []);
   const currentHead = getGitHead(gitRoot);
   const currentEntries = getGitDirtyEntries(repo.absCwd);
   const currentStaged = getStagedIndexBlobMap(gitRoot, relSubdir);
@@ -1201,6 +1574,7 @@ export function computeR1ToR2Delta(repo, r1Snapshot) {
   const changedFiles = [];
   const chunks = [];
   let totalBytes = 0;
+  let prodChangedLines = 0;
   const tmpDiffDir = fs.mkdtempSync(path.join(os.tmpdir(), "ship-gate-diff-"));
 
   try {
@@ -1328,6 +1702,10 @@ export function computeR1ToR2Delta(repo, r1Snapshot) {
         piece = `--- ${displayRel}: [changed since R1 (${prevExists ? "present" : "absent"} -> ${curKind})]`;
       }
 
+      if (piece && !piece.startsWith("--- ") && classifyDiffPath(displayRel, excludeMatchers) === "prod") {
+        prodChangedLines += countUnifiedDiffChangedLines(piece);
+      }
+
       const pieceBytes = Buffer.byteLength(piece, "utf8");
       if (totalBytes + pieceBytes <= MAX_INLINE_DIFF_BYTES) {
         chunks.push(piece);
@@ -1342,6 +1720,7 @@ export function computeR1ToR2Delta(repo, r1Snapshot) {
 
   return {
     changedFiles,
+    prodChangedLines,
     diffText: chunks.join("\n").trim() || "(no file content delta since Round 1)",
   };
 }
@@ -1486,10 +1865,27 @@ export function validateRound2Output(parsed, { fixedIds, rejectedBlockingIds, ch
 // Gate 3: Adversarial Codex Audit (Round 1 & Scope-Locked Round 2)
 // ---------------------------------------------------------------------------
 
-function buildRound1Prompt(repo, baseCommit) {
+function buildRound1Prompt(repo, baseCommit, diffStats = null) {
   const scopeDesc = baseCommit
     ? `Audit all changes from immutable commit \`${baseCommit}\` through the current working tree (including staged, unstaged, and untracked files).`
     : `Audit the current uncommitted diff (staged, unstaged, and untracked files in \`git status\`).`;
+
+  let diffSummaryBlock = "";
+  if (diffStats?.available) {
+    const lines = [
+      ``,
+      `Effective Diff Scope Summary (noise/lockfiles/binaries excluded):`,
+      `- Production code: ${diffStats.prodLines} changed lines across ${diffStats.prodFiles} file(s) (budget: warn>${diffStats.warnProdLines}, max>${diffStats.maxProdLines})`,
+      `- Tests: ${diffStats.testLines} lines (${diffStats.testFiles} file(s)) | Docs: ${diffStats.docLines} lines (${diffStats.docFiles} file(s)) | Excluded noise/binary: ${diffStats.excludedFiles} file(s)`,
+    ];
+    if (diffStats.topProdFiles.length > 0) {
+      lines.push(`- Largest production file deltas (prioritize invariants here first):`);
+      for (const f of diffStats.topProdFiles) {
+        lines.push(`  - ${f.path} (+${f.added}/-${f.deleted})`);
+      }
+    }
+    diffSummaryBlock = lines.join("\n");
+  }
 
   const invariantsBlock =
     repo.domainInvariants && repo.domainInvariants.length > 0
@@ -1500,6 +1896,7 @@ function buildRound1Prompt(repo, baseCommit) {
     `You are an independent adversarial code auditor operating in a read-only sandbox on repository "${repo.name}".`,
     scopeDesc,
     `Deterministic scripts already enforce formatting and protectedPaths isolation for both the working tree and base..HEAD.`,
+    diffSummaryBlock,
     ``,
     `Focus strictly on high-signal defects:`,
     `1. **Correctness & Edge Cases**: Broken control flow, wrong argument order, unhandled error paths, stale caches, race conditions, silent error swallowing.`,
@@ -1599,6 +1996,7 @@ export function cmdAudit({
   baseRef = null,
   model = null,
   force = false,
+  allowLargeDiff = null,
   codexRunner = null,
 }) {
   const roundNum = Number(round);
@@ -1612,6 +2010,16 @@ export function cmdAudit({
         "  Do NOT patch in circles — escalate the surviving P0/P1 findings and propose a targeted redesign."
     );
     return EXIT_REDESIGN_REQUIRED;
+  }
+
+  let validatedLargeDiffReason = null;
+  if (allowLargeDiff !== null && allowLargeDiff !== undefined) {
+    const chk = validateExplanationReason(allowLargeDiff, "--allow-large-diff");
+    if (!chk.ok) {
+      console.error(chk.error);
+      return EXIT_USAGE;
+    }
+    validatedLargeDiffReason = chk.value;
   }
 
   let targets;
@@ -1663,12 +2071,52 @@ export function cmdAudit({
 
     if (roundNum === 1) {
       console.log(`\n=== [Gate 3 · Audit Round 1] Repo: ${repo.name} ===`);
+      const diffStats = measureRepoDiffBudget(repo, baseCommit, config.diffBudget);
+      let recordedLargeDiffReason = null;
+      if (diffStats.available) {
+        console.log(
+          `[Diff Budget · ${repo.name}] prod: ${diffStats.prodLines} lines (${diffStats.prodFiles} files) | test: ${diffStats.testLines} (${diffStats.testFiles}) | doc: ${diffStats.docLines} (${diffStats.docFiles}) | excluded: ${diffStats.excludedFiles} [budget: warn>${diffStats.warnProdLines}, max>${diffStats.maxProdLines}]`
+        );
+        if (diffStats.band === "WARN") {
+          console.warn(
+            `[WARN] LARGE_DIFF in "${repo.name}": ${diffStats.prodLines} effective production lines (recommended <= ${diffStats.warnProdLines}).\n` +
+              `  Oversized diffs dilute review recall and increase Round 2 churn/exit-42 risk. Consider splitting unrelated changes into separate commits audited with --base <ref>.`
+          );
+        } else if (diffStats.band === "BLOCK") {
+          if (!validatedLargeDiffReason) {
+            console.error(
+              `[BLOCKED] DIFF_TOO_LARGE in "${repo.name}": ${diffStats.prodLines} effective production lines exceeds maxProdLines (${diffStats.maxProdLines}).`
+            );
+            if (diffStats.topProdFiles.length > 0) {
+              console.error("  Largest changed production files:");
+              for (const f of diffStats.topProdFiles.slice(0, 8)) {
+                console.error(`    - ${f.path} (+${f.added}/-${f.deleted}, ${f.lines} lines)`);
+              }
+            }
+            console.error(
+              `  Why: large multi-concern diffs reduce defect recall, lengthen audits, and amplify Round 2 exit-42 redesign trips.\n` +
+                `  Next step:\n` +
+                `    1. Split into smaller cohesive commits / subsystem slices (<= ${diffStats.warnProdLines} prod lines) and audit each with --base <ref>, OR\n` +
+                `    2. If genuinely indivisible (e.g. a single cohesive new module), re-run with:\n` +
+                `       ship-gate audit --round 1 --repo ${repo.name} --allow-large-diff "<concrete reason>"`
+            );
+            return EXIT_FAIL;
+          }
+          recordedLargeDiffReason = validatedLargeDiffReason;
+          console.log(
+            `[NOTICE] Large diff override recorded for transparency in seal (${diffStats.prodLines} prod lines > ${diffStats.maxProdLines}): ${recordedLargeDiffReason}`
+          );
+        }
+      } else {
+        console.log(`[Diff Budget · ${repo.name}] (non-git workspace; diff budget unavailable)`);
+      }
+
       const runId = crypto.randomBytes(6).toString("hex");
       const auditDir = path.join(stateDir, "audits", repoArtifactKey(repo.name), runId);
       const snapRunDir = path.join(stateDir, "snapshots", repoArtifactKey(repo.name), runId);
       ensurePrivateDir(auditDir);
       const outPath = path.join(auditDir, "r1.json");
-      const prompt = buildRound1Prompt(repo, baseCommit);
+      const prompt = buildRound1Prompt(repo, baseCommit, diffStats);
       const cleanupOrphanRun = () => {
         fs.rmSync(auditDir, { recursive: true, force: true });
         fs.rmSync(snapRunDir, { recursive: true, force: true });
@@ -1743,6 +2191,18 @@ export function cmdAudit({
             outPath,
             summary: parsed.summary,
             findings,
+            diffBudget: {
+              available: diffStats.available,
+              prodLines: diffStats.prodLines,
+              prodFiles: diffStats.prodFiles,
+              testLines: diffStats.testLines,
+              docLines: diffStats.docLines,
+              excludedFiles: diffStats.excludedFiles,
+              band: diffStats.band,
+              warnProdLines: diffStats.warnProdLines,
+              maxProdLines: diffStats.maxProdLines,
+              allowLargeDiffReason: recordedLargeDiffReason,
+            },
             snapshot,
             timestamp: new Date().toISOString(),
           },
@@ -1802,7 +2262,13 @@ export function cmdAudit({
       }
 
       console.log(`\n=== [Gate 3 · Scope-Locked Audit Round 2] Repo: ${repo.name} ===`);
-      const delta = computeR1ToR2Delta(repo, rec.r1.snapshot);
+      const delta = computeR1ToR2Delta(repo, rec.r1.snapshot, config.diffBudget);
+      if (delta.prodChangedLines > config.diffBudget.warnProdLines) {
+        console.warn(
+          `[WARN] LARGE_R2_FIX_DELTA in "${repo.name}": R1->R2 fix diff touched ${delta.prodChangedLines} production lines (recommended <= ${config.diffBudget.warnProdLines}).\n` +
+            `  Large fix diffs risk introducing new regressions and tripping exit 42; if structural flaws are expanding, prefer NEEDS_REDESIGN over patching.`
+        );
+      }
       const auditDir = path.join(stateDir, "audits", repoArtifactKey(repo.name), rec.runId);
       ensurePrivateDir(auditDir);
       const outPath = path.join(auditDir, "r2.json");
@@ -2106,6 +2572,7 @@ export function evaluateSeal({ config, stateDir, tier = "full", baseRef = null }
   const failures = [];
   let redesignRequired = false;
   const rejectedLedger = [];
+  const largeDiffOverrides = [];
 
   // 1. Live protected-paths check + Layer 1 static freshness per repo
   for (const repo of config.repos) {
@@ -2187,6 +2654,15 @@ export function evaluateSeal({ config, stateDir, tier = "full", baseRef = null }
         continue;
       }
 
+      if (aRec.r1.diffBudget?.allowLargeDiffReason) {
+        largeDiffOverrides.push({
+          repo: repo.name,
+          prodLines: aRec.r1.diffBudget.prodLines,
+          maxProdLines: aRec.r1.diffBudget.maxProdLines,
+          reason: aRec.r1.diffBudget.allowLargeDiffReason,
+        });
+      }
+
       if (aRec.r1.status === "CLEAN") {
         if (aRec.r1.repoTreeHash !== curHash) {
           failures.push(
@@ -2246,6 +2722,7 @@ export function evaluateSeal({ config, stateDir, tier = "full", baseRef = null }
     receipt,
     failures,
     rejectedLedger,
+    largeDiffOverrides,
   };
 }
 
@@ -2266,6 +2743,13 @@ export function cmdSeal({ config, stateDir, tier = "full", baseRef = null }) {
 
   if (ev.receipt.smoke?.skipped) {
     console.log(`\n[NOTICE] Smoke skipped with reason: ${ev.receipt.smoke.skipReason}`);
+  }
+
+  if (ev.largeDiffOverrides.length > 0) {
+    console.log(`\n[TRANSPARENCY · LARGE DIFF OVERRIDES (${ev.largeDiffOverrides.length})]`);
+    for (const o of ev.largeDiffOverrides) {
+      console.log(`  - [${o.repo}] ${o.prodLines} prod lines (limit ${o.maxProdLines}): ${o.reason}`);
+    }
   }
 
   if (ev.rejectedLedger.length > 0) {
@@ -2390,7 +2874,7 @@ Commands:
   status [--cwd <dir>] [--config <file>] [--base <ref>]
   static [--cwd <dir>] [--config <file>] [--repo <name>] [--base <ref>]
   smoke  [--cwd <dir>] [--config <file>] [--cmd <cmd> | --skip-smoke-reason <reason>]
-  audit  [--cwd <dir>] [--config <file>] --round <1|2> [--repo <name>] [--base <ref>] [--model <m>] [--force]
+  audit  [--cwd <dir>] [--config <file>] --round <1|2> [--repo <name>] [--base <ref>] [--model <m>] [--allow-large-diff <reason>] [--force]
   adjudicate [--cwd <dir>] [--config <file>] --repo <name> (--init | --file <path>)
   seal   [--cwd <dir>] [--config <file>] --tier <quick|full> [--base <ref>]
   reset  [--cwd <dir>] [--config <file>]
@@ -2443,6 +2927,7 @@ export function runCli(argv) {
         baseRef: opts.base || null,
         model: opts.model || null,
         force: Boolean(opts.force),
+        allowLargeDiff: opts["allow-large-diff"] ?? null,
       });
     case "adjudicate":
       return cmdAdjudicate({

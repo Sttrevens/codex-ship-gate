@@ -88,7 +88,15 @@ try {
   assert.equal(r3.status, 42, `expected exit 42 for round 3, got ${r3.status}`);
   assert.match(r3.stderr, /MAX_ROUNDS_EXCEEDED/);
 
-  console.log("[smoke-cli] PASS — real CLI subprocess verified seal, stale invalidation, recovery, and exit-42 cap.");
+  // 6. Oversized production diff MUST fail fast with DIFF_TOO_LARGE before invoking codex
+  const bigLines = Array.from({ length: 850 }, (_, i) => `export const v_${i} = ${i};`).join("\n") + "\n";
+  fs.writeFileSync(path.join(repoDir, "oversized.js"), bigLines);
+  assert.equal(run("node", cliArgs(["static"]), repoDir).status, 0);
+  const r1Big = run("node", cliArgs(["audit", "--round", "1"]), repoDir);
+  assert.equal(r1Big.status, 1, `expected exit 1 DIFF_TOO_LARGE, got ${r1Big.status}`);
+  assert.match(r1Big.stderr, /DIFF_TOO_LARGE/);
+
+  console.log("[smoke-cli] PASS — real CLI subprocess verified seal, stale invalidation, recovery, exit-42 cap, and diff-budget fail-fast.");
 } finally {
   fs.rmSync(repoDir, { recursive: true, force: true });
   fs.rmSync(stateDir, { recursive: true, force: true });
